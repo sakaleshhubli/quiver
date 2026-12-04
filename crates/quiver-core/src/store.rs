@@ -17,10 +17,39 @@ pub struct VectorStore {
 impl VectorStore {
     /// Creates an empty store for vectors of length `dim`.
     pub fn new(dim: usize) -> Result<Self> {
+        Self::with_capacity(dim, 0)
+    }
+
+    /// Creates an empty store with room for `rows` vectors already allocated.
+    ///
+    /// Use this when the final size is known (for example a bulk load), so
+    /// the underlying `Vec` does not have to grow and copy itself repeatedly.
+    pub fn with_capacity(dim: usize, rows: usize) -> Result<Self> {
         if dim == 0 {
             return Err(Error::InvalidDimension);
         }
-        Ok(Self { dim, data: Vec::new() })
+        let mut store = Self { dim, data: Vec::new() };
+        store.reserve(rows)?;
+        Ok(store)
+    }
+
+    /// Makes room for `additional_rows` more vectors without adding any.
+    ///
+    /// Fails with `CapacityExceeded` if those rows could not all be numbered
+    /// with a `u32`, or if the size in bytes would overflow.
+    pub fn reserve(&mut self, additional_rows: usize) -> Result<()> {
+        if additional_rows > 0 {
+            let last_row = self
+                .len()
+                .checked_add(additional_rows - 1)
+                .ok_or(Error::CapacityExceeded)?;
+            row_number(last_row)?;
+        }
+        let values = additional_rows
+            .checked_mul(self.dim)
+            .ok_or(Error::CapacityExceeded)?;
+        self.data.reserve(values);
+        Ok(())
     }
 
     /// Length of every vector in this store.
@@ -72,7 +101,7 @@ impl VectorStore {
     }
 
     /// Walks every row in order, yielding `(row number, vector)`.
-    pub fn iter(&self) -> impl Iterator<Item = (u32, &[f32])> {
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (u32, &[f32])> {
         // Cast is safe: `push` never lets the row count pass `u32` range.
         self.data
             .chunks_exact(self.dim)
@@ -205,5 +234,35 @@ mod tests {
             row_number(u32::MAX as usize + 1),
             Err(Error::CapacityExceeded)
         ));
+    }
+
+    #[test]
+    fn with_capacity_reserves_space_without_adding_rows() {
+        let store = VectorStore::with_capacity(3, 100).unwrap();
+        assert_eq!(store.len(), 0);
+        assert!(store.data.capacity() >= 300);
+    }
+
+    #[test]
+    fn with_capacity_rejects_zero_dimension() {
+        assert!(matches!(
+            VectorStore::with_capacity(0, 10),
+            Err(Error::InvalidDimension)
+        ));
+    }
+
+    #[test]
+    fn reserve_rejects_impossible_sizes() {
+        let mut store = VectorStore::new(3).unwrap();
+        assert!(matches!(
+            store.reserve(usize::MAX),
+            Err(Error::CapacityExceeded)
+        ));
+    }
+
+    #[test]
+    fn iter_knows_its_length() {
+        let store = store_with_three_rows();
+        assert_eq!(store.iter().len(), 3);
     }
 }
