@@ -2,6 +2,8 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
+use crate::metric::Metric;
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug)]
@@ -22,6 +24,7 @@ pub enum Error {
 
     // Config
     ModelMismatch { expected: String, actual: String },
+    MetricMismatch { expected: Metric, actual: Metric },
     InvalidConfig(String),
     DatabaseExists(PathBuf),
     DatabaseNotFound(PathBuf),
@@ -54,6 +57,9 @@ impl fmt::Display for Error {
             Error::CapacityExceeded => write!(f, "database is full (row limit reached)"),
             Error::ModelMismatch { expected, actual } => {
                 write!(f, "model mismatch: database uses '{expected}', got '{actual}'")
+            }
+            Error::MetricMismatch { expected, actual } => {
+                write!(f, "metric mismatch: database uses '{expected}', got '{actual}'")
             }
             Error::InvalidConfig(msg) => write!(f, "invalid config: {msg}"),
             Error::DatabaseExists(p) => write!(f, "database already exists at {}", p.display()),
@@ -94,6 +100,12 @@ mod tests {
     fn display_includes_the_numbers() {
         let e = Error::DimensionMismatch { expected: 384, actual: 3 };
         assert_eq!(e.to_string(), "dimension mismatch: expected 384, got 3");
+    }
+
+    #[test]
+    fn metric_mismatch_names_both_metrics() {
+        let e = Error::MetricMismatch { expected: Metric::Cosine, actual: Metric::L2 };
+        assert_eq!(e.to_string(), "metric mismatch: database uses 'cosine', got 'l2'");
     }
 
     #[test]
