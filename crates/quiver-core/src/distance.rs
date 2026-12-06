@@ -4,14 +4,39 @@
 //! The database checks dimensions and values once, at its API boundary, and
 //! the length checks in this file are `debug_assert`s that cost nothing in
 //! release builds.
+//!
+//! `dot` and `l2_squared` add up their products in `LANES` independent
+//! running sums instead of one. A single sum forces every addition to wait
+//! for the previous one, because float addition is not associative and the
+//! compiler may not reorder it. Independent sums break that chain and let
+//! the CPU (and the auto-vectorizer) work on several numbers at once.
+//! The side effect is that the last digits of a result can differ slightly
+//! from a plain left-to-right sum.
 
 use crate::error::{Error, Result};
 use crate::metric::Metric;
 
+/// How many numbers are processed per step, each with its own running sum.
+const LANES: usize = 8;
+
 /// Dot product: `a₁b₁ + a₂b₂ + ... + aₙbₙ`.
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len(), "vectors must have the same length");
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+
+    // `as_chunks` gives fixed-size arrays, so the compiler knows each chunk
+    // holds exactly `LANES` numbers and needs no bounds checks.
+    let (a_chunks, a_tail) = a.as_chunks::<LANES>();
+    let (b_chunks, b_tail) = b.as_chunks::<LANES>();
+
+    let mut lanes = [0.0f32; LANES];
+    for (x, y) in a_chunks.iter().zip(b_chunks) {
+        for i in 0..LANES {
+            lanes[i] += x[i] * y[i];
+        }
+    }
+
+    let tail: f32 = a_tail.iter().zip(b_tail).map(|(x, y)| x * y).sum();
+    lanes.iter().sum::<f32>() + tail
 }
 
 /// Squared L2 distance: `(a₁−b₁)² + ... + (aₙ−bₙ)²`.
@@ -20,13 +45,27 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
 /// so comparing squared distances ranks candidates identically for less work.
 pub fn l2_squared(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len(), "vectors must have the same length");
-    a.iter()
-        .zip(b)
+
+    let (a_chunks, a_tail) = a.as_chunks::<LANES>();
+    let (b_chunks, b_tail) = b.as_chunks::<LANES>();
+
+    let mut lanes = [0.0f32; LANES];
+    for (x, y) in a_chunks.iter().zip(b_chunks) {
+        for i in 0..LANES {
+            let diff = x[i] - y[i];
+            lanes[i] += diff * diff;
+        }
+    }
+
+    let tail: f32 = a_tail
+        .iter()
+        .zip(b_tail)
         .map(|(x, y)| {
             let diff = x - y;
             diff * diff
         })
-        .sum()
+        .sum();
+    lanes.iter().sum::<f32>() + tail
 }
 
 /// Rejects NaN and infinite values, reporting the first bad position.
@@ -152,5 +191,43 @@ mod tests {
             validate(&[1.0, f32::INFINITY, f32::NAN]),
             Err(Error::NonFiniteValue { index: 1 })
         ));
+    }
+
+    /// Deterministic test vector, different for each `seed`.
+    fn sample(len: usize, seed: f32) -> Vec<f32> {
+        (0..len).map(|i| ((i as f32 + seed) * 0.37).sin()).collect()
+    }
+
+    /// Every length from empty to well past two full chunks, so the tail
+    /// (0 to 7 leftover numbers) is exercised in every size.
+    #[test]
+    fn dot_and_l2_match_a_plain_f64_sum_at_every_length() {
+        for len in 0..=40 {
+            let a = sample(len, 1.0);
+            let b = sample(len, 2.0);
+
+            let want_dot: f64 = a.iter().zip(&b).map(|(x, y)| *x as f64 * *y as f64).sum();
+            let want_l2: f64 = a
+                .iter()
+                .zip(&b)
+                .map(|(x, y)| (*x as f64 - *y as f64).powi(2))
+                .sum();
+
+            assert!((dot(&a, &b) as f64 - want_dot).abs() < 1e-4, "dot, len {len}");
+            assert!(
+                (l2_squared(&a, &b) as f64 - want_l2).abs() < 1e-4,
+                "l2, len {len}"
+            );
+        }
+    }
+
+    #[test]
+    fn real_embedding_sizes_match_a_plain_f64_sum() {
+        for len in [128, 384, 768] {
+            let a = sample(len, 3.0);
+            let b = sample(len, 4.0);
+            let want: f64 = a.iter().zip(&b).map(|(x, y)| *x as f64 * *y as f64).sum();
+            assert!((dot(&a, &b) as f64 - want).abs() < 1e-3, "len {len}");
+        }
     }
 }
