@@ -70,6 +70,16 @@ impl TopK {
             }
         }
     }
+        /// Combines two heaps into one that holds the best `k` of both.
+    ///
+    /// Because every candidate has a total order (score, then lower row),
+    /// the result is the same however the rows were split between heaps.
+    pub fn merge(mut self, other: TopK) -> TopK {
+        for Reverse(c) in other.heap {
+            self.push(c.row, c.score);
+        }
+        self
+    }
 
     /// Consumes the heap and returns `(row, score)` pairs, best first.
     pub fn into_sorted(self) -> Vec<(u32, f32)> {
@@ -128,5 +138,21 @@ mod tests {
         top.push(1, -0.5);
         top.push(2, -2.0);
         assert_eq!(top.into_sorted(), vec![(1, -0.5), (2, -2.0)]);
+    }
+        #[test]
+    fn merge_equals_one_heap_fed_everything() {
+        let items = [(0, 0.3), (1, 0.9), (2, 0.9), (3, 0.1), (4, 0.5), (5, 0.9)];
+        let mut whole = TopK::new(3);
+        let mut left = TopK::new(3);
+        let mut right = TopK::new(3);
+        for (i, &(row, score)) in items.iter().enumerate() {
+            whole.push(row, score);
+            if i < 3 {
+                left.push(row, score);
+            } else {
+                right.push(row, score);
+            }
+        }
+        assert_eq!(left.merge(right).into_sorted(), whole.into_sorted());
     }
 }

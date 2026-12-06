@@ -109,6 +109,11 @@ impl VectorStore {
             .map(|(row, vector)| (row as u32, vector))
     }
 
+    /// All vectors back to back, for scans that split the data across threads.
+    pub(crate) fn as_flat(&self) -> &[f32] {
+        &self.data
+    }
+
     fn check_len(&self, vector: &[f32]) -> Result<()> {
         if vector.len() != self.dim {
             return Err(Error::DimensionMismatch {

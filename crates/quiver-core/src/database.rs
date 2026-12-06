@@ -14,11 +14,21 @@
 
 use std::collections::HashMap;
 
+use rayon::prelude::*;
+
 use crate::distance::{normalize, validate};
 use crate::error::{Error, Result};
 use crate::metric::Metric;
 use crate::store::VectorStore;
 use crate::topk::TopK;
+
+/// Below this many rows a scan stays on one thread: starting threads costs
+/// more than it saves on a small database. Tune it with the benchmarks.
+const PARALLEL_MIN_ROWS: usize = 10_000;
+
+/// Fewest rows one parallel task handles. Smaller pieces cost more in heap
+/// creation and merging than they save.
+const PARALLEL_MIN_BLOCK: usize = 2_048;
 
 /// What `upsert` did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,7 +135,8 @@ impl Database {
     /// the `k` best, best first.
     ///
     /// Returns fewer than `k` hits if the database holds fewer live vectors.
-    /// Equal scores are ordered by insertion row, so results are repeatable.
+    /// Equal scores are ordered by insertion row, so results are repeatable
+    /// (and identical whether or not the scan ran on several threads).
     /// Fails with `InvalidK` for `k = 0`, and with the same input errors as
     /// `insert` for a bad query.
     pub fn search(&self, query: &[f32], k: usize) -> Result<Vec<SearchHit>> {
@@ -134,13 +145,11 @@ impl Database {
         }
         let query = self.prepare(query)?;
 
-        let mut top = TopK::new(k);
-        for (row, vector) in self.store.iter() {
-            if self.deleted[row as usize] {
-                continue;
-            }
-            top.push(row, self.metric.score(&query, vector));
-        }
+        let top = if self.store.len() >= PARALLEL_MIN_ROWS {
+            self.scan_parallel(&query, k)
+        } else {
+            self.scan_sequential(&query, k)
+        };
 
         Ok(top
             .into_sorted()
@@ -150,6 +159,36 @@ impl Database {
                 score,
             })
             .collect())
+    }
+
+    fn scan_sequential(&self, query: &[f32], k: usize) -> TopK {
+        let mut top = TopK::new(k);
+        for (row, vector) in self.store.iter() {
+            if !self.deleted[row as usize] {
+                top.push(row, self.metric.score(query, vector));
+            }
+        }
+        top
+    }
+
+    /// Each thread scans a contiguous block of rows into its own heap, then
+    /// the heaps are merged.
+    fn scan_parallel(&self, query: &[f32], k: usize) -> TopK {
+        self.store
+            .as_flat()
+            .par_chunks_exact(self.dim())
+            .enumerate()
+            .with_min_len(PARALLEL_MIN_BLOCK)
+            .fold(
+                || TopK::new(k),
+                |mut top, (row, vector)| {
+                    if !self.deleted[row] {
+                        top.push(row as u32, self.metric.score(query, vector));
+                    }
+                    top
+                },
+            )
+            .reduce(|| TopK::new(k), TopK::merge)
     }
 
     /// Checks a user vector and returns the copy that will be stored or
@@ -459,6 +498,36 @@ mod tests {
                 naive.truncate(K);
 
                 assert_eq!(db.search(&query, K).unwrap(), naive, "metric {metric}");
+            }
+        }
+    }
+
+    /// The parallel scan must give exactly the sequential result, including
+    /// ties (every 10th vector is a copy of the one before it).
+    #[test]
+    fn parallel_scan_matches_sequential_scan() {
+        const N: u64 = 3_000;
+        const DIM: usize = 8;
+
+        for metric in Metric::ALL {
+            let mut rng = Rng(0x1234_5678);
+            let mut db = Database::new(DIM, metric).unwrap();
+            let mut vector = rng.vector(DIM);
+            for id in 0..N {
+                if id % 10 != 9 {
+                    vector = rng.vector(DIM);
+                }
+                db.insert(id, &vector).unwrap();
+            }
+            for id in (0..N).step_by(7) {
+                db.delete(id).unwrap();
+            }
+
+            for _ in 0..10 {
+                let query = db.prepare(&rng.vector(DIM)).unwrap();
+                let sequential = db.scan_sequential(&query, 10).into_sorted();
+                let parallel = db.scan_parallel(&query, 10).into_sorted();
+                assert_eq!(sequential, parallel, "metric {metric}");
             }
         }
     }
