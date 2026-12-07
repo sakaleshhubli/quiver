@@ -14,21 +14,11 @@
 
 use std::collections::HashMap;
 
-use rayon::prelude::*;
-
 use crate::distance::{normalize, validate};
 use crate::error::{Error, Result};
+use crate::index::flat;
 use crate::metric::Metric;
 use crate::store::VectorStore;
-use crate::topk::TopK;
-
-/// Below this many rows a scan stays on one thread: starting threads costs
-/// more than it saves on a small database. Tune it with the benchmarks.
-const PARALLEL_MIN_ROWS: usize = 10_000;
-
-/// Fewest rows one parallel task handles. Smaller pieces cost more in heap
-/// creation and merging than they save.
-const PARALLEL_MIN_BLOCK: usize = 2_048;
 
 /// What `upsert` did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,12 +134,7 @@ impl Database {
             return Err(Error::InvalidK);
         }
         let query = self.prepare(query)?;
-
-        let top = if self.store.len() >= PARALLEL_MIN_ROWS {
-            self.scan_parallel(&query, k)
-        } else {
-            self.scan_sequential(&query, k)
-        };
+        let top = flat::search(&self.store, &self.deleted, self.metric, &query, k);
 
         Ok(top
             .into_sorted()
@@ -159,36 +144,6 @@ impl Database {
                 score,
             })
             .collect())
-    }
-
-    fn scan_sequential(&self, query: &[f32], k: usize) -> TopK {
-        let mut top = TopK::new(k);
-        for (row, vector) in self.store.iter() {
-            if !self.deleted[row as usize] {
-                top.push(row, self.metric.score(query, vector));
-            }
-        }
-        top
-    }
-
-    /// Each thread scans a contiguous block of rows into its own heap, then
-    /// the heaps are merged.
-    fn scan_parallel(&self, query: &[f32], k: usize) -> TopK {
-        self.store
-            .as_flat()
-            .par_chunks_exact(self.dim())
-            .enumerate()
-            .with_min_len(PARALLEL_MIN_BLOCK)
-            .fold(
-                || TopK::new(k),
-                |mut top, (row, vector)| {
-                    if !self.deleted[row] {
-                        top.push(row as u32, self.metric.score(query, vector));
-                    }
-                    top
-                },
-            )
-            .reduce(|| TopK::new(k), TopK::merge)
     }
 
     /// Checks a user vector and returns the copy that will be stored or
@@ -525,8 +480,12 @@ mod tests {
 
             for _ in 0..10 {
                 let query = db.prepare(&rng.vector(DIM)).unwrap();
-                let sequential = db.scan_sequential(&query, 10).into_sorted();
-                let parallel = db.scan_parallel(&query, 10).into_sorted();
+                let sequential =
+                    flat::scan_sequential(&db.store, &db.deleted, metric, &query, 10)
+                        .into_sorted();
+                let parallel =
+                    flat::scan_parallel(&db.store, &db.deleted, metric, &query, 10)
+                        .into_sorted();
                 assert_eq!(sequential, parallel, "metric {metric}");
             }
         }

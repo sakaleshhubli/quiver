@@ -1,6 +1,7 @@
 mod database;
 mod distance;
 mod error;
+mod index;
 mod metric;
 mod store;
 mod topk;
